@@ -16,10 +16,12 @@ import (
 	"github.com/coroot/coroot-cluster-agent/config"
 	"github.com/coroot/coroot-cluster-agent/k8s"
 	"github.com/coroot/coroot-cluster-agent/metrics/clickhouse"
+	"github.com/coroot/coroot-cluster-agent/metrics/kafka"
 	"github.com/coroot/coroot-cluster-agent/metrics/mongo"
 	"github.com/coroot/coroot-cluster-agent/metrics/mysql"
 	"github.com/coroot/coroot-cluster-agent/metrics/opensearch"
 	"github.com/coroot/coroot-cluster-agent/metrics/postgres"
+	"github.com/coroot/coroot-cluster-agent/metrics/rabbitmq"
 	"github.com/coroot/coroot-cluster-agent/schema/emitter"
 	"github.com/coroot/logger"
 	"github.com/go-kit/log/level"
@@ -41,6 +43,9 @@ const (
 	// Scraped over HTTP(S): the OpenSearch REST API, the ClickHouse HTTP interface.
 	TargetTypeOpensearch TargetType = "opensearch"
 	TargetTypeClickhouse TargetType = "clickhouse"
+	TargetTypeKafka      TargetType = "kafka"
+	// Scraped over HTTP as well: RabbitMQ's own Prometheus plugin.
+	TargetTypeRabbitmq TargetType = "rabbitmq"
 )
 
 type Credentials struct {
@@ -289,6 +294,23 @@ func (t *Target) StartExporter(reg *prometheus.Registry, credentials Credentials
 		t.setCollector(collector)
 		t.stop = func() { _ = collector.Close() }
 
+	case TargetTypeKafka:
+		collector, err := kafka.New(t.Addr, collectTimeout, t.logger)
+		if err != nil {
+			return err
+		}
+		t.setCollector(collector)
+		t.stop = func() { _ = collector.Close() }
+
+	case TargetTypeRabbitmq:
+		baseURL, client, err := t.httpEndpoint(tlsCreds, collectTimeout)
+		if err != nil {
+			return err
+		}
+		collector := rabbitmq.New(baseURL, client, collectTimeout, t.logger)
+		t.setCollector(collector)
+		t.stop = func() { _ = collector.Close() }
+
 	default:
 		return fmt.Errorf("unsupported target type: %s", t.Type)
 	}
@@ -436,6 +458,20 @@ func TargetFromPod(pod *k8s.Pod) *Target {
 		t = &Target{
 			Type: TargetTypeMemcached,
 			Addr: net.JoinHostPort(pod.IP, cmp.Or(pod.Annotations["coroot.com/memcached-scrape-port"], "11211")),
+		}
+	}
+
+	if pod.Annotations["coroot.com/kafka-scrape"] == "true" {
+		t = &Target{
+			Type: TargetTypeKafka,
+			Addr: net.JoinHostPort(pod.IP, cmp.Or(pod.Annotations["coroot.com/kafka-scrape-port"], "9092")),
+		}
+	}
+
+	if pod.Annotations["coroot.com/rabbitmq-scrape"] == "true" {
+		t = &Target{
+			Type: TargetTypeRabbitmq,
+			Addr: net.JoinHostPort(pod.IP, cmp.Or(pod.Annotations["coroot.com/rabbitmq-scrape-port"], "15692")),
 		}
 	}
 
