@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"cmp"
+	"crypto/tls"
 	"fmt"
 	"maps"
 	"net"
@@ -295,7 +296,11 @@ func (t *Target) StartExporter(reg *prometheus.Registry, credentials Credentials
 		t.stop = func() { _ = collector.Close() }
 
 	case TargetTypeKafka:
-		collector, err := kafka.New(t.Addr, collectTimeout, t.logger)
+		tlsConfig, err := t.tlsConfig(tlsCreds)
+		if err != nil {
+			return err
+		}
+		collector, err := kafka.New(t.Addr, credentials.Username, credentials.Password, tlsConfig, collectTimeout, t.logger)
 		if err != nil {
 			return err
 		}
@@ -328,24 +333,32 @@ func (t *Target) StopExporter(reg *prometheus.Registry) {
 	}
 }
 
-// httpEndpoint is the base URL and client of a target scraped over HTTP(S).
-// The `tls` param: "" or "false" is plain HTTP, "true" verifies the server
-// certificate, "skip-verify" does not. A TLS secret (CA or client
-// certificate) turns TLS on unless the param says "false".
-func (t *Target) httpEndpoint(tlsCreds common.TLSCredentials, timeout time.Duration) (string, *http.Client, error) {
+// tlsConfig is the TLS setup of a target scraped over HTTP or the Kafka
+// protocol, nil for plaintext. The `tls` param: "" or "false" is plaintext,
+// "true" verifies the server certificate, "skip-verify" does not. A TLS secret
+// (CA or client certificate) turns TLS on unless the param says "false".
+func (t *Target) tlsConfig(tlsCreds common.TLSCredentials) (*tls.Config, error) {
 	tlsParam := t.Params["tls"]
 	hasCreds := tlsCreds.CA != "" || (tlsCreds.Cert != "" && tlsCreds.Key != "")
+	if tlsParam == "false" || (tlsParam == "" && !hasCreds) {
+		return nil, nil
+	}
+	return common.DatabaseTLSConfig(tlsCreds, tlsParam == "skip-verify")
+}
+
+// httpEndpoint is the base URL and client of a target scraped over HTTP(S).
+func (t *Target) httpEndpoint(tlsCreds common.TLSCredentials, timeout time.Duration) (string, *http.Client, error) {
+	cfg, err := t.tlsConfig(tlsCreds)
+	if err != nil {
+		return "", nil, err
+	}
 	transport := &http.Transport{
 		MaxIdleConnsPerHost: 1,
 		IdleConnTimeout:     2 * time.Minute,
+		TLSClientConfig:     cfg,
 	}
 	scheme := "http"
-	if tlsParam != "false" && (tlsParam != "" || hasCreds) {
-		cfg, err := common.DatabaseTLSConfig(tlsCreds, tlsParam == "skip-verify")
-		if err != nil {
-			return "", nil, err
-		}
-		transport.TLSClientConfig = cfg
+	if cfg != nil {
 		scheme = "https"
 	}
 	return scheme + "://" + t.Addr, &http.Client{Transport: transport, Timeout: timeout}, nil
@@ -461,13 +474,6 @@ func TargetFromPod(pod *k8s.Pod) *Target {
 		}
 	}
 
-	if pod.Annotations["coroot.com/kafka-scrape"] == "true" {
-		t = &Target{
-			Type: TargetTypeKafka,
-			Addr: net.JoinHostPort(pod.IP, cmp.Or(pod.Annotations["coroot.com/kafka-scrape-port"], "9092")),
-		}
-	}
-
 	if pod.Annotations["coroot.com/rabbitmq-scrape"] == "true" {
 		t = &Target{
 			Type: TargetTypeRabbitmq,
@@ -475,7 +481,7 @@ func TargetFromPod(pod *k8s.Pod) *Target {
 		}
 	}
 
-	for typ, defaultPort := range map[TargetType]string{TargetTypeOpensearch: "9200", TargetTypeClickhouse: "8123"} {
+	for typ, defaultPort := range map[TargetType]string{TargetTypeOpensearch: "9200", TargetTypeClickhouse: "8123", TargetTypeKafka: "9092"} {
 		p := "coroot.com/" + string(typ) + "-scrape"
 		if pod.Annotations[p] != "true" {
 			continue

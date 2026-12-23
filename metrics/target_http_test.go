@@ -50,6 +50,30 @@ func TestTargetFromPodHTTPDatabases(t *testing.T) {
 	}
 }
 
+func TestTargetFromPodKafkaWithPassword(t *testing.T) {
+	target := TargetFromPod(&k8s.Pod{IP: "10.0.0.5", Annotations: map[string]string{
+		"coroot.com/kafka-scrape":                                 "true",
+		"coroot.com/kafka-scrape-port":                            "9093",
+		"coroot.com/kafka-scrape-credentials-username":            "kafka-coroot",
+		"coroot.com/kafka-scrape-credentials-secret-name":         "kafka-coroot",
+		"coroot.com/kafka-scrape-credentials-secret-password-key": "password",
+		"coroot.com/kafka-scrape-tls-secret-name":                 "kafka-cluster-ca-cert",
+		"coroot.com/kafka-scrape-tls-secret-ca-key":               "ca.crt",
+	}})
+	if target == nil || target.Addr != "10.0.0.5:9093" || target.Credentials.Username != "kafka-coroot" {
+		t.Fatalf("target: %+v", target)
+	}
+	if s := target.CredentialsSecret; s.Name != "kafka-coroot" || s.UsernameKey != "" || s.PasswordKey != "password" {
+		t.Errorf("credentials secret: %+v", s)
+	}
+	if s := target.TLSSecret; s.Name != "kafka-cluster-ca-cert" || s.CAKey != "ca.crt" {
+		t.Errorf("TLS secret: %+v", s)
+	}
+	if cfg, err := target.tlsConfig(common.TLSCredentials{}); err != nil || cfg != nil {
+		t.Errorf("without a TLS secret or param Kafka stays plaintext, got %v, %v", cfg, err)
+	}
+}
+
 func TestTargetFromPodMessageBrokers(t *testing.T) {
 	for _, tc := range []struct {
 		typ         TargetType
