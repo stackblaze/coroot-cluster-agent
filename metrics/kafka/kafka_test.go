@@ -1,14 +1,22 @@
 package kafka
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"maps"
+	"math/big"
+	"net/http/httptest"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/coroot/coroot-cluster-agent/common"
 	"github.com/coroot/logger"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -363,7 +371,7 @@ func TestVersionFromFeatures(t *testing.T) {
 }
 
 func TestCollectUnreachable(t *testing.T) {
-	c, err := New("127.0.0.1:1", time.Second, logger.NewKlog("test"))
+	c, err := New("127.0.0.1:1", "", "", nil, time.Second, logger.NewKlog("test"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,4 +380,41 @@ func TestCollectUnreachable(t *testing.T) {
 	if v, ok := got["kafka_up"]; !ok || v != 0 || len(got) != 2 {
 		t.Errorf("want only kafka_up 0 and an error, got %v", got)
 	}
+}
+
+// A broker whose certificate another CA signed must not get the credentials.
+func TestCollectUntrustedCertificate(t *testing.T) {
+	broker := httptest.NewTLSServer(nil)
+	defer broker.Close()
+	cfg, err := common.DatabaseTLSConfig(common.TLSCredentials{CA: otherCA(t)}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(broker.Listener.Addr().String(), "coroot", "s3cret", cfg, 5*time.Second, logger.NewKlog("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	got := samples(t, c.Collect)
+	if got["kafka_up"] != 0 || len(got) != 2 {
+		t.Errorf("want kafka_up 0 and an error, got %v", got)
+	}
+	for k := range got {
+		if k != "kafka_up" && !strings.Contains(k, "unknown authority") {
+			t.Errorf("want a certificate error, got %q", k)
+		}
+	}
+}
+
+func otherCA(t *testing.T) string {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tpl := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, tpl, tpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }

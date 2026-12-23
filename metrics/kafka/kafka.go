@@ -1,5 +1,5 @@
 // Package kafka collects Apache Kafka statistics over the Kafka protocol
-// (no authentication, plaintext). Each target is one broker and reports what
+// (SCRAM-SHA-512 and TLS when configured). Each target is one broker and reports what
 // that broker is responsible for: the partitions it leads, the logs on its
 // disk, the consumer groups it coordinates. Summed over the brokers these
 // give the cluster's figures.
@@ -7,6 +7,7 @@ package kafka
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/netip"
@@ -19,6 +20,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
+	"github.com/twmb/franz-go/pkg/sasl/scram"
 )
 
 var (
@@ -61,8 +63,9 @@ type Collector struct {
 
 // New returns a collector for the broker listening on addr (host:port). It
 // does not connect: the client does that on the first scrape and keeps its
-// connections until Close.
-func New(addr string, timeout time.Duration, logger logger.Logger) (*Collector, error) {
+// connections until Close. An empty username means no authentication, a nil
+// tlsConfig means plaintext.
+func New(addr, username, password string, tlsConfig *tls.Config, timeout time.Duration, logger logger.Logger) (*Collector, error) {
 	host, port, err := common.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -70,7 +73,7 @@ func New(addr string, timeout time.Duration, logger logger.Logger) (*Collector, 
 	versions := kversion.Stable()
 	// From v10 on the response names topics by id instead of by name.
 	versions.SetMaxKeyVersion(int16(kmsg.OffsetFetch), 9)
-	client, err := kgo.NewClient(
+	opts := []kgo.Opt{
 		kgo.SeedBrokers(addr),
 		kgo.ClientID(clientID),
 		kgo.MaxVersions(versions),
@@ -78,7 +81,14 @@ func New(addr string, timeout time.Duration, logger logger.Logger) (*Collector, 
 		// One retry gets over a connection the broker closed in the meantime.
 		kgo.RequestRetries(1),
 		kgo.DisableClientMetrics(),
-	)
+	}
+	if tlsConfig != nil {
+		opts = append(opts, kgo.DialTLSConfig(tlsConfig))
+	}
+	if username != "" {
+		opts = append(opts, kgo.SASL(scram.Auth{User: username, Pass: password}.AsSha512Mechanism()))
+	}
+	client, err := kgo.NewClient(opts...)
 	if err != nil {
 		return nil, err
 	}
